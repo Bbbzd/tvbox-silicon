@@ -1,0 +1,97 @@
+name: Build iOS 16 IPA (unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios16]
+
+jobs:
+  build:
+    # Package.swift 是 swift-tools-version:6.0，需要 Swift 6 工具链；macos-14 只有 Xcode 15，编不动。
+    runs-on: macos-15
+    timeout-minutes: 300
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          python3 --version
+
+      - name: Install build tools
+        run: brew install xcodegen meson ninja cmake pkg-config
+
+      - name: Cache FFmpeg / libass sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg
+            ~/Library/Caches/tvbox-libass
+          key: apple-media-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
+
+      - name: Patch for iOS 16
+        run: |
+          python3 scripts/ios16/prepare.py
+          git --no-pager diff --stat
+
+      - name: Build FFmpeg xcframework
+        run: Scripts/build-apple-ffmpeg.sh
+
+      - name: Build libass xcframework
+        run: Scripts/build-apple-libass.sh
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          grep -m1 "IPHONEOS_DEPLOYMENT_TARGET" TVBox.xcodeproj/project.pbxproj
+
+      - name: Build app (no signing)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TVBox.xcodeproj \
+            -scheme TVBox-iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DD \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | tail -n 120
+          echo "::group::错误汇总"
+          grep -n "error:" build.log | head -n 200 || true
+          echo "::endgroup::"
+          echo "error 总行数: $(grep -c 'error:' build.log || true)"
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          APP=$(find build/DD/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app = $APP"
+          test -n "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qr yingxia-ios16-unsigned.ipa Payload
+          BIN="Payload/$(basename "$APP")/$(basename "$APP" .app)"
+          echo "== LC_BUILD_VERSION =="
+          otool -l "$BIN" | grep -A4 "LC_BUILD_VERSION" | head -10
+          echo "== 大小 =="
+          du -sh yingxia-ios16-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: yingxia-ios16-unsigned
+          path: out/yingxia-ios16-unsigned.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
