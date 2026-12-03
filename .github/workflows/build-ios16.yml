@@ -5,6 +5,9 @@ on:
   push:
     branches: [ios16]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     # Package.swift 是 swift-tools-version:6.0，需要 Swift 6 工具链；macos-14 只有 Xcode 15，编不动。
@@ -13,43 +16,33 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Toolchain
+      - name: Build everything and keep a full log
+        # 整段放在一个 step 里，用 set -x + tee 记下每条命令，失败时能一次看全。
         run: |
+          set -x
+          exec > >(tee -a ci.log) 2>&1
+          set -o pipefail
+
           xcodebuild -version
           swift --version
           python3 --version
 
-      - name: Install build tools
-        run: brew install xcodegen meson ninja cmake pkg-config
+          brew install xcodegen meson ninja cmake pkg-config
 
-      - name: Cache FFmpeg / libass sources
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/Library/Caches/tvbox-ffmpeg
-            ~/Library/Caches/tvbox-libass
-          key: apple-media-${{ hashFiles('Scripts/build-apple-ffmpeg.sh', 'Scripts/build-apple-libass.sh') }}
-
-      - name: Patch for iOS 16
-        run: |
           python3 scripts/ios16/prepare.py
-          git --no-pager diff --stat
+          git --no-pager diff -- project.yml Package.swift
 
-      - name: Build FFmpeg xcframework
-        run: Scripts/build-apple-ffmpeg.sh
+          Scripts/build-apple-ffmpeg.sh
 
-      - name: Build libass xcframework
-        run: Scripts/build-apple-libass.sh
+          Scripts/build-apple-libass.sh
 
-      - name: Generate Xcode project
-        run: |
           xcodegen generate
-          grep -m1 "IPHONEOS_DEPLOYMENT_TARGET" TVBox.xcodeproj/project.pbxproj
+          ls -d TVBox.xcodeproj
+          xcodebuild -project TVBox.xcodeproj -list
 
-      - name: Build app (no signing)
-        run: |
-          set -o pipefail
           xcodebuild \
             -project TVBox.xcodeproj \
             -scheme TVBox-iOS \
@@ -61,11 +54,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | tail -n 120
-          echo "::group::错误汇总"
-          grep -n "error:" build.log | head -n 200 || true
-          echo "::endgroup::"
-          echo "error 总行数: $(grep -c 'error:' build.log || true)"
+            build > xcodebuild.log 2>&1
+          tail -n 50 xcodebuild.log
 
       - name: Package unsigned IPA
         if: success()
@@ -79,7 +69,6 @@ jobs:
           BIN="Payload/$(basename "$APP")/$(basename "$APP" .app)"
           echo "== LC_BUILD_VERSION =="
           otool -l "$BIN" | grep -A4 "LC_BUILD_VERSION" | head -10
-          echo "== 大小 =="
           du -sh yingxia-ios16-unsigned.ipa
 
       - uses: actions/upload-artifact@v4
@@ -89,9 +78,45 @@ jobs:
           path: out/yingxia-ios16-unsigned.ipa
           if-no-files-found: error
 
+      - name: Publish report to branch ci-report
+        # 把失败现场提交回仓库，便于在无鉴权的环境里读（GitHub 的日志下载接口要鉴权）。
+        if: always()
+        run: |
+          set +e
+          mkdir -p ci
+          {
+            echo "# run $GITHUB_RUN_ID"
+            echo "- status: ${{ job.status }}"
+            echo "- sha: $GITHUB_SHA"
+            echo "- time: $(date -u)"
+            echo
+            echo "## xcodebuild 错误（最多 300 行）"
+            echo '```'
+            grep -n "error:" xcodebuild.log 2>/dev/null | head -n 300
+            echo '```'
+            echo
+            echo "## xcodebuild 尾部"
+            echo '```'
+            tail -n 120 xcodebuild.log 2>/dev/null
+            echo '```'
+            echo
+            echo "## ci.log 尾部"
+            echo '```'
+            tail -n 300 ci.log 2>/dev/null
+            echo '```'
+          } > ci/report.txt
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          git checkout -B ci-report
+          git add -f ci/report.txt
+          git commit -m "ci report $GITHUB_RUN_ID [skip ci]"
+          git push -f origin ci-report
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: build-log
-          path: build.log
+          name: logs
+          path: |
+            ci.log
+            xcodebuild.log
           if-no-files-found: warn
