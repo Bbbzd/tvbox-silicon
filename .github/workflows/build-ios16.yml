@@ -10,8 +10,9 @@ permissions:
 
 jobs:
   build:
-    # Package.swift 是 swift-tools-version:6.0，需要 Swift 6 工具链；macos-14 只有 Xcode 15，编不动。
-    runs-on: macos-15
+    # Package.swift 是 swift-tools-version:6.0，需要 Swift 6（Xcode 16+）。
+    # 用 Intel 版 runner：macOS arm64 的标准 runner 排队经常拿不到机器。
+    runs-on: macos-15-intel
     timeout-minutes: 300
 
     steps:
@@ -102,7 +103,7 @@ jobs:
             echo
             echo "## ci.log 尾部"
             echo '```'
-            tail -n 300 ci.log 2>/dev/null
+            tail -n 400 ci.log 2>/dev/null
             echo '```'
           } > ci/report.txt
           git config user.name "ci"
